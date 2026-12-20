@@ -137,3 +137,83 @@ stages:
               echo "Configuration: PASSED"
               echo "===================================="
             displayName: 'Terraform Validation Summary'
+
+
+  # ==========================================
+  # STAGE 3: INFRASTRUCTURE SECURITY VALIDATION
+  # ==========================================
+
+  - stage: SecurityValidation
+    displayName: 'Infrastructure Security Validation'
+    dependsOn: TerraformValidation
+    condition: succeeded()
+
+    jobs:
+      - job: CheckovSecurityScan
+        displayName: 'Checkov Infrastructure Security Scan'
+
+        steps:
+          - checkout: self
+            clean: true
+            persistCredentials: false
+
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '3.11'
+              addToPath: true
+            displayName: 'Configure Python Environment'
+
+          - bash: |
+              set -euo pipefail
+
+              python -m venv "$(Agent.TempDirectory)/checkov-venv"
+
+              "$(Agent.TempDirectory)/checkov-venv/bin/python" \
+                -m pip install "checkov==3.2.533"
+
+              echo "##vso[task.prependpath]$(Agent.TempDirectory)/checkov-venv/bin"
+
+            displayName: 'Install Checkov'
+
+          - bash: |
+              set -euo pipefail
+
+              checkov --version
+
+            displayName: 'Verify Checkov Installation'
+
+          - bash: |
+              set -euo pipefail
+
+              REPORT_DIR="$(Agent.TempDirectory)/checkov-results"
+              mkdir -p "$REPORT_DIR"
+
+              checkov \
+                --directory "$(Build.SourcesDirectory)" \
+                --framework terraform \
+                --compact \
+                --skip-download \
+                --output cli \
+                --output junitxml \
+                --output-file-path "console,$REPORT_DIR/checkov-results.xml"
+
+            displayName: 'Execute Checkov Security Scan'
+
+          - task: PublishTestResults@2
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFormat: 'JUnit'
+              testResultsFiles: 'checkov-results.xml'
+              searchFolder: '$(Agent.TempDirectory)/checkov-results'
+              testRunTitle: 'Terraform Infrastructure Security Scan'
+              failTaskOnFailedTests: true
+              failTaskOnMissingResultsFile: false
+            displayName: 'Publish Checkov Security Results'
+
+          - bash: |
+              echo "===================================="
+              echo "Checkov Security Scan Completed"
+              echo "No blocking security violations reported"
+              echo "===================================="
+            condition: succeeded()
+            displayName: 'Security Validation Summary'
