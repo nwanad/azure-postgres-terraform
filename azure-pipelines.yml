@@ -1,3 +1,4 @@
+
 name: Azure-PostgreSQL-CI-$(Date:yyyyMMdd)-$(Rev:r)
 
 trigger:
@@ -5,12 +6,26 @@ trigger:
     include:
       - main
 
-pr: none
+pr:
+  branches:
+    include:
+      - main
 
 pool:
   vmImage: 'ubuntu-latest'
 
+variables:
+  terraformVersion: '1.13.5'
+  terraformWorkingDirectory: '$(Build.SourcesDirectory)/environments/dev'
+  TF_IN_AUTOMATION: 'true'
+  TF_INPUT: 'false'
+
 stages:
+
+  # ==========================================
+  # STAGE 1: PIPELINE FOUNDATION VALIDATION
+  # ==========================================
+
   - stage: FoundationValidation
     displayName: 'Pipeline Foundation Validation'
 
@@ -23,21 +38,102 @@ stages:
             clean: true
             persistCredentials: false
 
-          - script: |
+          - bash: |
+              set -euo pipefail
               echo "Azure PostgreSQL Terraform Project"
-              echo "Azure DevOps pipeline integration successful"
               echo "Build ID: $(Build.BuildId)"
-              echo "Source branch: $(Build.SourceBranch)"
+              echo "Source Branch: $(Build.SourceBranch)"
               echo "Agent OS: $(Agent.OS)"
+              git --version
             displayName: 'Validate Pipeline Environment'
 
-          - script: |
-              git --version
-              pwd
-              ls -la
-              ls -la environments/dev
+          - bash: |
+              set -euo pipefail
+              test -f environments/dev/main.tf
+              test -f environments/dev/providers.tf
+              test -f environments/dev/versions.tf
+              test -f environments/dev/backend.hcl
+              test -f environments/dev/.terraform.lock.hcl
+              echo "Repository structure validation passed"
             displayName: 'Validate Repository Structure'
 
-          - script: |
-              echo "Pipeline foundation validation completed"
-            displayName: 'Validation Summary'
+  # ==========================================
+  # STAGE 2: TERRAFORM VALIDATION
+  # ==========================================
+
+  - stage: TerraformValidation
+    displayName: 'Terraform Code Validation'
+    dependsOn: FoundationValidation
+    condition: succeeded()
+
+    jobs:
+      - job: ValidateTerraform
+        displayName: 'Validate Terraform Configuration'
+
+        steps:
+          - checkout: self
+            clean: true
+            persistCredentials: false
+
+          - bash: |
+              set -euo pipefail
+
+              VERSION="$(terraformVersion)"
+              BASE_URL="https://releases.hashicorp.com/terraform/${VERSION}"
+              PACKAGE="terraform_${VERSION}_linux_amd64.zip"
+
+              INSTALL_DIR="$(Agent.TempDirectory)/terraform-bin"
+              mkdir -p "$INSTALL_DIR"
+              cd "$INSTALL_DIR"
+
+              curl -fsSLO "${BASE_URL}/${PACKAGE}"
+              curl -fsSLO "${BASE_URL}/terraform_${VERSION}_SHA256SUMS"
+
+              grep " ${PACKAGE}$" \
+                "terraform_${VERSION}_SHA256SUMS" | sha256sum -c -
+
+              unzip -o "$PACKAGE"
+              chmod +x terraform
+
+              echo "##vso[task.prependpath]$INSTALL_DIR"
+
+            displayName: 'Install Terraform'
+
+          - bash: |
+              set -euo pipefail
+              terraform version
+              terraform version -json | jq -e \
+                --arg version "$(terraformVersion)" \
+                '.terraform_version == $version'
+            displayName: 'Verify Terraform Version'
+
+          - bash: |
+              set -euo pipefail
+              terraform fmt -check -recursive -diff
+            workingDirectory: '$(Build.SourcesDirectory)'
+            displayName: 'Terraform Formatting Check'
+
+          - bash: |
+              set -euo pipefail
+              terraform init \
+                -backend=false \
+                -input=false \
+                -lockfile=readonly \
+                -no-color
+            workingDirectory: '$(terraformWorkingDirectory)'
+            displayName: 'Terraform Initialize Without Backend'
+
+          - bash: |
+              set -euo pipefail
+              terraform validate -no-color
+            workingDirectory: '$(terraformWorkingDirectory)'
+            displayName: 'Terraform Configuration Validation'
+
+          - bash: |
+              echo "===================================="
+              echo "Terraform CI Validation Successful"
+              echo "Formatting: PASSED"
+              echo "Initialization: PASSED"
+              echo "Configuration: PASSED"
+              echo "===================================="
+            displayName: 'Terraform Validation Summary'
