@@ -1,0 +1,43 @@
+name: Azure-PostgreSQL-CI-$(Date:yyyyMMdd)-$(Rev:r)
+
+trigger:
+  branches:
+    include:
+      - main
+
+pr: none
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+stages:
+  - stage: FoundationValidation
+    displayName: 'Pipeline Foundation Validation'
+
+    jobs:
+      - job: ValidateEnvironment
+        displayName: 'Validate Agent and Repository'
+
+        steps:
+          - checkout: self
+            clean: true
+            persistCredentials: false
+
+          - script: |
+              echo "Azure PostgreSQL Terraform Project"
+              echo "Azure DevOps pipeline integration successful"
+              echo "Build ID: $(Build.BuildId)"
+              echo "Source branch: $(Build.SourceBranch)"
+              echo "Agent OS: $(Agent.OS)"
+            displayName: 'Validate Pipeline Environment'
+
+          - script: |
+              git --version
+              pwd
+              ls -la
+              ls -la environments/dev
+            displayName: 'Validate Repository Structure'
+
+          - script: |
+              echo "Pipeline foundation validation completed"
+            displayName: 'Validation Summary'
