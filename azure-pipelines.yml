@@ -248,27 +248,27 @@ stages:
             condition: and(succeeded(), eq(variables['scanRequired'], 'true'))
             displayName: 'Execute Checkov Security Scan'
 
-                  # FC-03: TEST ONLY - Simulate malformed XML security report.
+                  # FC-04: TEST ONLY - Simulate invalid JUnit security report.
           - bash: |
               set -euo pipefail
 
               REPORT="$(Agent.TempDirectory)/checkov-results/checkov-results.xml"
 
-              echo "FC-03: Simulating malformed XML security report"
+              echo "FC-04: Simulating invalid JUnit security report"
 
               test -s "$REPORT"
 
-              echo '<testsuite><testcase>' > "$REPORT"
+              echo '<invalid><testcase/></invalid>' > "$REPORT"
 
               test -f "$REPORT"
               test -s "$REPORT"
 
-              echo "FC-03: Security report exists but contains malformed XML"
+              echo "FC-04: Security report exists but contains an invalid JUnit structure"
 
               ls -l "$REPORT"
 
             condition: and(succeeded(), eq(variables['scanRequired'], 'true'), eq(variables['Build.SourceBranch'], 'refs/heads/test/checkov-fail-closed'))
-            displayName: 'FC-03 - Simulate Malformed XML Security Report'
+            displayName: 'FC-04 - Simulate Invalid JUnit Security Report'
           # Validate security evidence, even when Checkov fails.
           - bash: |
               set -euo pipefail
