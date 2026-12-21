@@ -248,24 +248,27 @@ stages:
             condition: and(succeeded(), eq(variables['scanRequired'], 'true'))
             displayName: 'Execute Checkov Security Scan'
 
-                    # FC-01: TEST ONLY - Simulate missing security report.
+                  # FC-02: TEST ONLY - Simulate empty security report.
           - bash: |
               set -euo pipefail
 
               REPORT="$(Agent.TempDirectory)/checkov-results/checkov-results.xml"
 
-              echo "FC-01: Simulating missing security report"
+              echo "FC-02: Simulating empty security report"
 
               test -s "$REPORT"
 
-              rm -- "$REPORT"
+              truncate -s 0 "$REPORT"
 
-              test ! -e "$REPORT"
+              test -f "$REPORT"
+              test ! -s "$REPORT"
 
-              echo "FC-01: Security report successfully removed"
+              echo "FC-02: Security report exists but contains zero bytes"
+
+              ls -l "$REPORT"
 
             condition: and(succeeded(), eq(variables['scanRequired'], 'true'), eq(variables['Build.SourceBranch'], 'refs/heads/test/checkov-fail-closed'))
-            displayName: 'FC-01 - Simulate Missing Security Report'
+            displayName: 'FC-02 - Simulate Empty Security Report'
           # Validate security evidence, even when Checkov fails.
           - bash: |
               set -euo pipefail
