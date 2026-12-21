@@ -1,0 +1,341 @@
+
+name: Azure-PostgreSQL-CI-$(Date:yyyyMMdd)-$(Rev:r)
+
+trigger:
+  branches:
+    include:
+      - main
+
+pr:
+  branches:
+    include:
+      - main
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  terraformVersion: '1.13.5'
+  terraformWorkingDirectory: '$(Build.SourcesDirectory)/environments/dev'
+  TF_IN_AUTOMATION: 'true'
+  TF_INPUT: 'false'
+
+stages:
+
+  # ==========================================
+  # STAGE 1: PIPELINE FOUNDATION VALIDATION
+  # ==========================================
+
+  - stage: FoundationValidation
+    displayName: 'Pipeline Foundation Validation'
+
+    jobs:
+      - job: ValidateEnvironment
+        displayName: 'Validate Agent and Repository'
+
+        steps:
+          - checkout: self
+            clean: true
+            persistCredentials: false
+
+          - bash: |
+              set -euo pipefail
+              echo "Azure PostgreSQL Terraform Project"
+              echo "Build ID: $(Build.BuildId)"
+              echo "Source Branch: $(Build.SourceBranch)"
+              echo "Agent OS: $(Agent.OS)"
+              git --version
+            displayName: 'Validate Pipeline Environment'
+
+          - bash: |
+              set -euo pipefail
+              test -f environments/dev/main.tf
+              test -f environments/dev/providers.tf
+              test -f environments/dev/versions.tf
+              test -f environments/dev/backend.hcl
+              test -f environments/dev/.terraform.lock.hcl
+              echo "Repository structure validation passed"
+            displayName: 'Validate Repository Structure'
+
+  # ==========================================
+  # STAGE 2: TERRAFORM VALIDATION
+  # ==========================================
+
+  - stage: TerraformValidation
+    displayName: 'Terraform Code Validation'
+    dependsOn: FoundationValidation
+    condition: succeeded()
+
+    jobs:
+      - job: ValidateTerraform
+        displayName: 'Validate Terraform Configuration'
+
+        steps:
+          - checkout: self
+            clean: true
+            persistCredentials: false
+
+          - bash: |
+              set -euo pipefail
+
+              VERSION="$(terraformVersion)"
+              BASE_URL="https://releases.hashicorp.com/terraform/${VERSION}"
+              PACKAGE="terraform_${VERSION}_linux_amd64.zip"
+
+              INSTALL_DIR="$(Agent.TempDirectory)/terraform-bin"
+              mkdir -p "$INSTALL_DIR"
+              cd "$INSTALL_DIR"
+
+              curl -fsSLO "${BASE_URL}/${PACKAGE}"
+              curl -fsSLO "${BASE_URL}/terraform_${VERSION}_SHA256SUMS"
+
+              grep " ${PACKAGE}$" \
+                "terraform_${VERSION}_SHA256SUMS" | sha256sum -c -
+
+              unzip -o "$PACKAGE"
+              chmod +x terraform
+
+              echo "##vso[task.prependpath]$INSTALL_DIR"
+
+            displayName: 'Install Terraform'
+
+          - bash: |
+              set -euo pipefail
+              terraform version
+              terraform version -json | jq -e \
+                --arg version "$(terraformVersion)" \
+                '.terraform_version == $version'
+            displayName: 'Verify Terraform Version'
+
+          - bash: |
+              set -euo pipefail
+              terraform fmt -check -recursive -diff
+            workingDirectory: '$(Build.SourcesDirectory)'
+            displayName: 'Terraform Formatting Check'
+
+          - bash: |
+              set -euo pipefail
+              terraform init \
+                -backend=false \
+                -input=false \
+                -lockfile=readonly \
+                -no-color
+            workingDirectory: '$(terraformWorkingDirectory)'
+            displayName: 'Terraform Initialize Without Backend'
+
+          - bash: |
+              set -euo pipefail
+              terraform validate -no-color
+            workingDirectory: '$(terraformWorkingDirectory)'
+            displayName: 'Terraform Configuration Validation'
+
+          - bash: |
+              echo "===================================="
+              echo "Terraform CI Validation Successful"
+              echo "Formatting: PASSED"
+              echo "Initialization: PASSED"
+              echo "Configuration: PASSED"
+              echo "===================================="
+            displayName: 'Terraform Validation Summary'
+
+
+  
+  # ==========================================
+  # STAGE 3: INFRASTRUCTURE SECURITY VALIDATION
+  # ==========================================
+
+  - stage: SecurityValidation
+    displayName: 'Infrastructure Security Validation'
+    dependsOn: TerraformValidation
+    condition: succeeded()
+
+    jobs:
+      - job: CheckovSecurityScan
+        displayName: 'Checkov Infrastructure Security Scan'
+
+        steps:
+          - checkout: self
+            clean: true
+            persistCredentials: false
+
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '3.11'
+              addToPath: true
+            displayName: 'Configure Python Environment'
+
+          - bash: |
+              set -euo pipefail
+
+              python -m venv "$(Agent.TempDirectory)/checkov-venv"
+
+              "$(Agent.TempDirectory)/checkov-venv/bin/python" \
+                -m pip install "checkov==3.2.533"
+
+              echo "##vso[task.prependpath]$(Agent.TempDirectory)/checkov-venv/bin"
+
+            displayName: 'Install Checkov'
+
+          - bash: |
+              set -euo pipefail
+              checkov --version
+              python -c "import hcl2"
+            displayName: 'Verify Checkov Installation'
+
+          # Identify the temporary bootstrap-only configuration.
+          - bash: |
+              set -euo pipefail
+
+              python - <<'PY'
+              import pathlib
+              import subprocess
+              import hcl2
+
+              allowed = {
+                  "environments/dev/main.tf",
+                  "environments/dev/providers.tf",
+                  "environments/dev/versions.tf",
+              }
+
+              tracked = subprocess.check_output(
+                  ["git", "ls-files", "-z"]
+              ).decode().split("\0")
+
+              files = {
+                  f for f in tracked
+                  if f.endswith((".tf", ".tf.json"))
+              }
+
+              bootstrap = files == allowed
+
+              if bootstrap:
+                  for filename in sorted(files):
+                      with open(filename, encoding="utf-8-sig") as handle:
+                          config = hcl2.load(handle)
+
+                      if set(config) - {"terraform", "provider"}:
+                          bootstrap = False
+                          break
+
+              if bootstrap:
+                  print("BOOTSTRAP ONLY: No deployable infrastructure.")
+                  print("Security scan is not applicable.")
+                  print("##vso[task.setvariable variable=scanRequired]false")
+              else:
+                  print("Infrastructure security scanning is required.")
+                  print("##vso[task.setvariable variable=scanRequired]true")
+              PY
+
+            workingDirectory: '$(Build.SourcesDirectory)'
+            displayName: 'Determine Security Scan Requirement'
+
+          # Execute the security scan.
+          - bash: |
+              set -euo pipefail
+
+              REPORT_DIR="$(Agent.TempDirectory)/checkov-results"
+              mkdir -p "$REPORT_DIR"
+
+              checkov \
+                --directory "$(Build.SourcesDirectory)" \
+                --framework terraform \
+                --compact \
+                --skip-download \
+                --output cli \
+                --output junitxml \
+                --output-file-path "console,$REPORT_DIR/checkov-results.xml"
+
+            condition: and(succeeded(), eq(variables['scanRequired'], 'true'))
+            displayName: 'Execute Checkov Security Scan'
+
+          # Validate security evidence, even when Checkov fails.
+          - bash: |
+              set -euo pipefail
+
+              python - <<'PY'
+              import pathlib
+              import xml.etree.ElementTree as ET
+
+              report = pathlib.Path(
+                  "$(Agent.TempDirectory)/checkov-results/checkov-results.xml"
+              )
+
+              if not report.is_file() or report.stat().st_size == 0:
+                  raise SystemExit("ERROR: Checkov security report is missing or empty.")
+
+              root = ET.parse(report).getroot()
+
+              if root.tag not in ("testsuite", "testsuites"):
+                  raise SystemExit("ERROR: Invalid JUnit report structure.")
+
+              cases = list(root.iter("testcase"))
+              skipped = sum(c.find("skipped") is not None for c in cases)
+              failed = sum(c.find("failure") is not None for c in cases)
+              errors = sum(c.find("error") is not None for c in cases)
+              evaluated = len(cases) - skipped
+
+              print(f"Total checks: {len(cases)}")
+              print(f"Evaluated checks: {evaluated}")
+              print(f"Skipped checks: {skipped}")
+              print(f"Failed checks: {failed}")
+              print(f"Errors: {errors}")
+
+              if evaluated == 0:
+                  raise SystemExit("ERROR: No security checks were evaluated.")
+
+              if errors:
+                  raise SystemExit("ERROR: Security report contains execution errors.")
+
+              if failed:
+                  print(f"WARNING: {failed} security policy violations detected.")
+                  print("Security violations are enforced by Checkov and test publication.")
+
+              print("Security report validation passed.")
+              PY
+
+            condition: and(succeededOrFailed(), eq(variables['scanRequired'], 'true'))
+            displayName: 'Validate Checkov Security Report'
+
+          # Publish individual security test results.
+          - task: PublishTestResults@2
+            condition: and(succeededOrFailed(), eq(variables['scanRequired'], 'true'))
+            inputs:
+              testResultsFormat: 'JUnit'
+              testResultsFiles: 'checkov-results.xml'
+              searchFolder: '$(Agent.TempDirectory)/checkov-results'
+              testRunTitle: 'Terraform Infrastructure Security Scan'
+              failTaskOnFailedTests: true
+              failTaskOnMissingResultsFile: true
+              failTaskOnFailureToPublishResults: true
+            displayName: 'Publish Checkov Security Results'
+
+          # Retain the security report as pipeline evidence.
+          - task: PublishPipelineArtifact@1
+            condition: and(succeededOrFailed(), eq(variables['scanRequired'], 'true'))
+            inputs:
+              targetPath: '$(Agent.TempDirectory)/checkov-results'
+              artifact: 'checkov-security-results'
+              publishLocation: 'pipeline'
+            displayName: 'Publish Security Evidence Artifact'
+
+          - bash: |
+              set -euo pipefail
+
+              echo "===================================="
+
+              if [ "$(scanRequired)" = "false" ]; then
+                echo "Security Status: NOT APPLICABLE"
+                echo "Reason: Bootstrap-only configuration"
+              elif [ "$(scanRequired)" = "true" ]; then
+                echo "Security Status: PASSED"
+                echo "Security report validated successfully"
+                echo "No blocking security violations reported"
+              else
+                echo "ERROR: Security scan requirement is unknown"
+                exit 1
+              fi
+
+              echo "===================================="
+
+            condition: succeeded()
+            displayName: 'Security Validation Summary'
