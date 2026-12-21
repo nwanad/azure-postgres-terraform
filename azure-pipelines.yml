@@ -139,7 +139,7 @@ stages:
             displayName: 'Terraform Validation Summary'
 
 
-  
+
   # ==========================================
   # STAGE 3: INFRASTRUCTURE SECURITY VALIDATION
   # ==========================================
@@ -248,6 +248,24 @@ stages:
             condition: and(succeeded(), eq(variables['scanRequired'], 'true'))
             displayName: 'Execute Checkov Security Scan'
 
+                    # FC-01: TEST ONLY - Simulate missing security report.
+          - bash: |
+              set -euo pipefail
+
+              REPORT="$(Agent.TempDirectory)/checkov-results/checkov-results.xml"
+
+              echo "FC-01: Simulating missing security report"
+
+              test -s "$REPORT"
+
+              rm -- "$REPORT"
+
+              test ! -e "$REPORT"
+
+              echo "FC-01: Security report successfully removed"
+
+            condition: and(succeeded(), eq(variables['scanRequired'], 'true'), eq(variables['Build.SourceBranch'], 'refs/heads/test/checkov-fail-closed'))
+            displayName: 'FC-01 - Simulate Missing Security Report'
           # Validate security evidence, even when Checkov fails.
           - bash: |
               set -euo pipefail
