@@ -248,27 +248,27 @@ stages:
             condition: and(succeeded(), eq(variables['scanRequired'], 'true'))
             displayName: 'Execute Checkov Security Scan'
 
-                  # FC-04: TEST ONLY - Simulate invalid JUnit security report.
+                  # FC-05: TEST ONLY - Simulate zero security checks.
           - bash: |
               set -euo pipefail
 
               REPORT="$(Agent.TempDirectory)/checkov-results/checkov-results.xml"
 
-              echo "FC-04: Simulating invalid JUnit security report"
+              echo "FC-05: Simulating zero security checks"
 
               test -s "$REPORT"
 
-              echo '<invalid><testcase/></invalid>' > "$REPORT"
+              echo '<testsuite/>' > "$REPORT"
 
               test -f "$REPORT"
               test -s "$REPORT"
 
-              echo "FC-04: Security report exists but contains an invalid JUnit structure"
+              echo "FC-05: Security report exists but contains zero security checks"
 
               ls -l "$REPORT"
 
             condition: and(succeeded(), eq(variables['scanRequired'], 'true'), eq(variables['Build.SourceBranch'], 'refs/heads/test/checkov-fail-closed'))
-            displayName: 'FC-04 - Simulate Invalid JUnit Security Report'
+            displayName: 'FC-05 - Simulate Zero Security Checks'
           # Validate security evidence, even when Checkov fails.
           - bash: |
               set -euo pipefail
