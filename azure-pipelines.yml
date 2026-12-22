@@ -248,27 +248,27 @@ stages:
             condition: and(succeeded(), eq(variables['scanRequired'], 'true'))
             displayName: 'Execute Checkov Security Scan'
 
-                  # FC-05: TEST ONLY - Simulate zero security checks.
+                  # FC-06: TEST ONLY - Simulate all security checks skipped.
           - bash: |
               set -euo pipefail
 
               REPORT="$(Agent.TempDirectory)/checkov-results/checkov-results.xml"
 
-              echo "FC-05: Simulating zero security checks"
+              echo "FC-06: Simulating all security checks skipped"
 
               test -s "$REPORT"
 
-              echo '<testsuite/>' > "$REPORT"
+              echo '<testsuite><testcase name="skipped-check"><skipped/></testcase></testsuite>' > "$REPORT"
 
               test -f "$REPORT"
               test -s "$REPORT"
 
-              echo "FC-05: Security report exists but contains zero security checks"
+              echo "FC-06: Security report exists but contains all security checks skipped"
 
               ls -l "$REPORT"
 
             condition: and(succeeded(), eq(variables['scanRequired'], 'true'), eq(variables['Build.SourceBranch'], 'refs/heads/test/checkov-fail-closed'))
-            displayName: 'FC-05 - Simulate Zero Security Checks'
+            displayName: 'FC-06 - Simulate All Security Checks Skipped'
           # Validate security evidence, even when Checkov fails.
           - bash: |
               set -euo pipefail
