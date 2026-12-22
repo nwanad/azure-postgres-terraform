@@ -238,7 +238,7 @@ stages:
 
               checkov \
                 --directory "$(Build.SourcesDirectory)" \
-                --framework terraform --sg01-invalid-argument \
+                --framework terraform \
                 --compact \
                 --skip-download \
                 --output cli \
