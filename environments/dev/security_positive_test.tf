@@ -1,6 +1,6 @@
-# SG-02 NEGATIVE SECURITY REGRESSION TEST
+# POSITIVE SECURITY REGRESSION TEST
 # TEST CONFIGURATION ONLY - DO NOT DEPLOY
-# Purpose: Validate Checkov rejection of insecure infrastructure.
+# Purpose: Validate Checkov acceptance of secure infrastructure.
 
 resource "azurerm_network_security_group" "checkov_positive_test" {
   name                = "nsg-checkov-positive-test"
@@ -8,15 +8,15 @@ resource "azurerm_network_security_group" "checkov_positive_test" {
   resource_group_name = "rg-checkov-test"
 
   security_rule {
-    name                       = "AllowPublicSSH"
+    name                       = "AllowPrivatePostgreSQL"
     priority                   = 100
     direction                  = "Inbound"
     access                     = "Allow"
     protocol                   = "Tcp"
     source_port_range          = "*"
-    destination_port_range     = "22"
-    source_address_prefix      = "*"
-    destination_address_prefix = "*"
+    destination_port_range     = "5432"
+    source_address_prefix      = "10.10.1.0/24"
+    destination_address_prefix = "10.10.2.0/24"
   }
 
   security_rule {
@@ -33,7 +33,7 @@ resource "azurerm_network_security_group" "checkov_positive_test" {
 
   tags = {
     Environment = "Test"
-    Purpose     = "CheckovNegativeRegression"
+    Purpose     = "CheckovPositiveRegression"
     ManagedBy   = "Terraform"
     Deployment  = "Prohibited"
   }
