@@ -1,0 +1,140 @@
+
+name: Azure-PostgreSQL-CD-DEV-$(Date:yyyyMMdd)-$(Rev:r)
+
+trigger: none
+pr: none
+
+variables:
+  terraformWorkingDirectory: '$(Build.SourcesDirectory)/environments/dev'
+  TF_IN_AUTOMATION: 'true'
+  TF_INPUT: 'false'
+
+pool:
+  name: 'Azure-Terraform-DEV'
+  demands:
+    - Agent.OS -equals Windows_NT
+
+stages:
+
+  # STAGE 1: DEPLOYMENT READINESS
+
+  - stage: DeploymentReadiness
+    displayName: 'Azure Deployment Readiness'
+
+    jobs:
+      - job: ValidateDeploymentAgent
+        displayName: 'Validate Self-Hosted Agent'
+
+        steps:
+          - checkout: self
+            clean: true
+            persistCredentials: false
+
+          - powershell: |
+              $ErrorActionPreference = "Stop"
+
+              Write-Host "Agent: $(Agent.Name)"
+              Write-Host "Agent OS: $(Agent.OS)"
+
+              terraform version
+              if ($LASTEXITCODE -ne 0) {
+                  throw "Terraform is unavailable"
+              }
+
+              az version
+              if ($LASTEXITCODE -ne 0) {
+                  throw "Azure CLI is unavailable"
+              }
+
+              Write-Host "Agent validation passed"
+
+            displayName: 'Validate Terraform and Azure CLI'
+
+          - task: AzureCLI@2
+            displayName: 'Validate Federated Azure Authentication'
+            inputs:
+              azureSubscription: 'sc-azure-postgres-dev'
+              scriptType: 'ps'
+              scriptLocation: 'inlineScript'
+              addSpnToEnvironment: true
+              inlineScript: |
+                $ErrorActionPreference = "Stop"
+
+                az account show --output table
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Azure authentication failed"
+                }
+
+                az group show `
+                  --name rg-postgres-dev-eastus2-001 `
+                  --output table
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "DEV resource group access failed"
+                }
+
+                Write-Host "Federated authentication passed"
+
+  # STAGE 2: TERRAFORM REMOTE BACKEND
+
+  - stage: TerraformBackend
+    displayName: 'Terraform Remote Backend'
+    dependsOn: DeploymentReadiness
+    condition: succeeded()
+
+    jobs:
+      - job: InitializeTerraform
+        displayName: 'Initialize Terraform Remote State'
+
+        steps:
+          - checkout: self
+            clean: true
+            persistCredentials: false
+
+          - task: AzureCLI@2
+            displayName: 'Initialize Azure Storage Backend'
+            inputs:
+              azureSubscription: 'sc-azure-postgres-dev'
+              scriptType: 'ps'
+              scriptLocation: 'inlineScript'
+              addSpnToEnvironment: true
+              workingDirectory: '$(terraformWorkingDirectory)'
+              inlineScript: |
+                $ErrorActionPreference = "Stop"
+
+                $env:ARM_CLIENT_ID = $env:servicePrincipalId
+                $env:ARM_TENANT_ID = $env:tenantId
+                $env:ARM_OIDC_TOKEN = $env:idToken
+                $env:ARM_USE_OIDC = "true"
+                $env:ARM_USE_AZUREAD = "true"
+
+                $env:ARM_SUBSCRIPTION_ID = az account show --query id -o tsv
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Subscription lookup failed"
+                }
+
+                terraform init `
+                  -backend-config="backend.hcl" `
+                  -reconfigure `
+                  -input=false `
+                  -lockfile=readonly
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Terraform initialization failed"
+                }
+
+                terraform validate
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Terraform validation failed"
+                }
+
+                terraform state list
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Remote state access failed"
+                }
+
+                Write-Host "Remote backend validation passed"
