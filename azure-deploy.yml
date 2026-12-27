@@ -4,10 +4,19 @@ name: Azure-PostgreSQL-CD-DEV-$(Date:yyyyMMdd)-$(Rev:r)
 trigger: none
 pr: none
 
+
 variables:
-  terraformWorkingDirectory: '$(Build.SourcesDirectory)/environments/dev'
-  TF_IN_AUTOMATION: 'true'
-  TF_INPUT: 'false'
+  - group: vg-terraform-postgres-dev
+
+  - name: terraformWorkingDirectory
+    value: '$(Build.SourcesDirectory)/environments/dev'
+
+  - name: TF_IN_AUTOMATION
+    value: 'true'
+
+  - name: TF_INPUT
+    value: 'false'
+
 
 pool:
   name: 'Azure-Terraform-DEV'
@@ -67,7 +76,7 @@ stages:
                 }
 
                 az group show `
-                  --name rg-postgres-dev-eastus2-001 `
+                  --name "$(TF_VAR_resource_group_name)" `
                   --output table
 
                 if ($LASTEXITCODE -ne 0) {
@@ -138,3 +147,240 @@ stages:
                 }
 
                 Write-Host "Remote backend validation passed"
+
+
+  # STAGE 3: TERRAFORM PLAN
+
+  - stage: TerraformPlan
+    displayName: 'Terraform Infrastructure Plan'
+    dependsOn: TerraformBackend
+    condition: succeeded()
+
+    jobs:
+      - job: GenerateTerraformPlan
+        displayName: 'Generate DEV Infrastructure Plan'
+
+        steps:
+          - checkout: self
+            clean: true
+            persistCredentials: false
+
+          - task: AzureCLI@2
+            displayName: 'Generate Terraform Plan'
+
+            inputs:
+              azureSubscription: 'sc-azure-postgres-dev'
+              scriptType: 'ps'
+              scriptLocation: 'inlineScript'
+              addSpnToEnvironment: true
+              workingDirectory: '$(terraformWorkingDirectory)'
+
+              inlineScript: |
+                $ErrorActionPreference = "Stop"
+
+                # Configure Azure workload identity authentication.
+
+                $env:ARM_CLIENT_ID = $env:servicePrincipalId
+                $env:ARM_TENANT_ID = $env:tenantId
+                $env:ARM_OIDC_TOKEN = $env:idToken
+                $env:ARM_USE_OIDC = "true"
+                $env:ARM_USE_AZUREAD = "true"
+
+                $env:ARM_SUBSCRIPTION_ID = az account show --query id -o tsv
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Subscription lookup failed"
+                }
+
+                # Validate required environment variables.
+
+                $requiredVariables = @(
+                    "TF_VAR_resource_group_name",
+                    "TF_VAR_location",
+                    "TF_VAR_vnet_name",
+                    "TF_VAR_vnet_address_space",
+                    "TF_VAR_postgresql_subnet_name",
+                    "TF_VAR_postgresql_subnet_prefixes",
+                    "TF_VAR_management_subnet_name",
+                    "TF_VAR_management_subnet_prefixes",
+                    "TF_VAR_private_dns_zone_name",
+                    "TF_VAR_vnet_link_name",
+                    "TF_VAR_tags"
+                )
+
+                foreach ($variable in $requiredVariables) {
+                    $value = [Environment]::GetEnvironmentVariable($variable)
+
+                    if ([string]::IsNullOrWhiteSpace($value)) {
+                        throw "Required Terraform variable missing: $variable"
+                    }
+
+                    if ($value -match '^\$\(.+\)$') {
+                        throw "Unresolved pipeline variable: $variable"
+                    }
+
+                    Write-Host "Validated variable: $variable"
+                }
+
+                # Prevent local tfvars from overriding pipeline variables.
+
+                $unexpectedFiles = Get-ChildItem -Path . -File -Force |
+                    Where-Object {
+                        $_.Name -eq "terraform.tfvars" -or
+                        $_.Name -eq "terraform.tfvars.json" -or
+                        $_.Name -like "*.auto.tfvars" -or
+                        $_.Name -like "*.auto.tfvars.json"
+                    }
+
+                if ($unexpectedFiles) {
+                    throw "Unexpected automatically loaded Terraform variable files detected"
+                }
+
+                # Initialize the remote Terraform backend.
+
+                terraform init `
+                  -backend-config="backend.hcl" `
+                  -reconfigure `
+                  -input=false `
+                  -lockfile=readonly `
+                  -no-color
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Terraform initialization failed"
+                }
+
+                # Validate Terraform configuration.
+
+                terraform validate -no-color
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Terraform validation failed"
+                }
+
+                # Create a temporary directory for the saved plan.
+
+                $planDirectory = Join-Path "$(Agent.TempDirectory)" "terraform-plan-$(Build.BuildId)"
+
+                New-Item `
+                  -ItemType Directory `
+                  -Path $planDirectory `
+                  -Force | Out-Null
+
+                $planFile = Join-Path $planDirectory "dev.tfplan"
+
+                try {
+
+                    Write-Host "Generating DEV infrastructure plan"
+
+                    terraform plan `
+                      -input=false `
+                      -lock=true `
+                      -lock-timeout=5m `
+                      -detailed-exitcode `
+                      -no-color `
+                      "-out=$planFile"
+
+                    $planExitCode = $LASTEXITCODE
+
+                    switch ($planExitCode) {
+                        0 {
+                            Write-Host "Terraform Plan succeeded: No changes required"
+                        }
+
+                        1 {
+                            throw "Terraform Plan failed"
+                        }
+
+                        2 {
+                            Write-Host "Terraform Plan succeeded: Infrastructure changes detected"
+                        }
+
+                        default {
+                            throw "Unexpected Terraform exit code: $planExitCode"
+                        }
+                    }
+
+                    if (-not (Test-Path $planFile)) {
+                        throw "Terraform plan file was not generated"
+                    }
+
+                    # Inspect the saved plan without publishing raw JSON.
+
+                    $planJson = terraform show -json $planFile
+
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Unable to inspect Terraform plan"
+                    }
+
+                    $plan = ($planJson -join "`n") | ConvertFrom-Json
+
+                    $creates = 0
+                    $updates = 0
+                    $deletes = 0
+
+                    foreach ($resource in $plan.resource_changes) {
+
+                        if ($resource.mode -ne "managed") {
+                            continue
+                        }
+
+                        $actions = @($resource.change.actions)
+
+                        if ($actions -contains "create") {
+                            $creates++
+                        }
+
+                        if ($actions -contains "update") {
+                            $updates++
+                        }
+
+                        if ($actions -contains "delete") {
+                            $deletes++
+                        }
+                    }
+
+                    Write-Host "========================================"
+                    Write-Host "TERRAFORM PLAN SUMMARY"
+                    Write-Host "========================================"
+                    Write-Host "Environment: DEV"
+                    Write-Host "Commit: $(Build.SourceVersion)"
+                    Write-Host "Resources to create: $creates"
+                    Write-Host "Resources to update: $updates"
+                    Write-Host "Resources to delete: $deletes"
+                    Write-Host "========================================"
+
+                    # Block destructive changes, including replacements.
+
+                    if ($deletes -gt 0) {
+                        throw "Destructive infrastructure changes detected. Deployment blocked."
+                    }
+
+                    Write-Host "Terraform Plan validation passed"
+
+                }
+                finally {
+
+                    # Remove potentially sensitive temporary plan data.
+
+                    if (Test-Path $planDirectory) {
+                        Remove-Item $planDirectory -Recurse -Force
+                    }
+                }
+
+                exit 0
+
+            env:
+              TF_IN_AUTOMATION: 'true'
+              TF_INPUT: 'false'
+
+              TF_VAR_resource_group_name: $(TF_VAR_resource_group_name)
+              TF_VAR_location: $(TF_VAR_location)
+              TF_VAR_vnet_name: $(TF_VAR_vnet_name)
+              TF_VAR_vnet_address_space: $(TF_VAR_vnet_address_space)
+              TF_VAR_postgresql_subnet_name: $(TF_VAR_postgresql_subnet_name)
+              TF_VAR_postgresql_subnet_prefixes: $(TF_VAR_postgresql_subnet_prefixes)
+              TF_VAR_management_subnet_name: $(TF_VAR_management_subnet_name)
+              TF_VAR_management_subnet_prefixes: $(TF_VAR_management_subnet_prefixes)
+              TF_VAR_private_dns_zone_name: $(TF_VAR_private_dns_zone_name)
+              TF_VAR_vnet_link_name: $(TF_VAR_vnet_link_name)
+              TF_VAR_tags: $(TF_VAR_tags)
