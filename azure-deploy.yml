@@ -25,10 +25,119 @@ pool:
 
 stages:
 
+
+  # STAGE 0: CI GOVERNANCE
+
+  - stage: CIGovernance
+    displayName: 'Validate Same-Commit CI Governance'
+
+    jobs:
+      - job: VerifySuccessfulCI
+        displayName: 'Verify Successful CI Execution'
+
+        steps:
+          - checkout: none
+
+          - powershell: |
+              $ErrorActionPreference = "Stop"
+
+              $ciDefinitionId = 1
+              $sourceCommit = $env:BUILD_SOURCEVERSION
+              $sourceBranch = $env:BUILD_SOURCEBRANCH
+              $repositoryId = $env:BUILD_REPOSITORY_ID
+              $repositoryType = $env:BUILD_REPOSITORY_PROVIDER
+              $collectionUri = $env:SYSTEM_COLLECTIONURI
+              $projectId = $env:SYSTEM_TEAMPROJECTID
+              $token = $env:SYSTEM_ACCESSTOKEN
+
+              if ([string]::IsNullOrWhiteSpace($token)) {
+                  throw "System.AccessToken is unavailable."
+              }
+
+              if ($sourceCommit -notmatch '^[a-fA-F0-9]{40}$') {
+                  throw "Invalid source commit."
+              }
+
+              if ([string]::IsNullOrWhiteSpace($sourceBranch) -or
+                  [string]::IsNullOrWhiteSpace($repositoryId) -or
+                  [string]::IsNullOrWhiteSpace($repositoryType)) {
+                  throw "Source repository metadata is unavailable."
+              }
+
+              Write-Host "========================================"
+              Write-Host "CI GOVERNANCE VALIDATION"
+              Write-Host "========================================"
+              Write-Host "CI Definition ID: $ciDefinitionId"
+              Write-Host "Source Commit: $sourceCommit"
+              Write-Host "Source Branch: $sourceBranch"
+              Write-Host "Repository: $repositoryId"
+
+              $headers = @{
+                  Authorization = "Bearer $token"
+              }
+
+              $encodedBranch = [uri]::EscapeDataString($sourceBranch)
+              $encodedRepository = [uri]::EscapeDataString($repositoryId)
+              $encodedType = [uri]::EscapeDataString($repositoryType)
+
+              $uri = "${collectionUri}${projectId}/_apis/build/builds"
+              $uri += "?definitions=$ciDefinitionId"
+              $uri += "&branchName=$encodedBranch"
+              $uri += "&repositoryId=$encodedRepository"
+              $uri += "&repositoryType=$encodedType"
+              $uri += "&statusFilter=completed"
+              $uri += "&resultFilter=succeeded"
+              $uri += "&queryOrder=finishTimeDescending"
+              $uri += '&$top=100'
+              $uri += "&api-version=7.1"
+
+              try {
+                  $response = Invoke-RestMethod `
+                      -Uri $uri `
+                      -Method Get `
+                      -Headers $headers `
+                      -TimeoutSec 60
+              }
+              catch {
+                  throw "Unable to retrieve CI execution history. Governance validation failed. $($_.Exception.Message)"
+              }
+
+              $matchingRun = $response.value |
+                  Where-Object {
+                      $_.definition.id -eq $ciDefinitionId -and
+                      $_.sourceVersion -eq $sourceCommit -and
+                      $_.sourceBranch -ceq $sourceBranch -and
+                      $_.repository.id -eq $repositoryId -and
+                      $_.status -eq "completed" -and
+                      $_.result -eq "succeeded"
+                  } |
+                  Select-Object -First 1
+
+              if (-not $matchingRun) {
+                  Write-Host "##vso[task.logissue type=error]No successful CI execution found for the exact deployment commit."
+                  throw "CI governance validation failed. Deployment blocked."
+              }
+
+              Write-Host "Matching CI Run ID: $($matchingRun.id)"
+              Write-Host "CI Result: $($matchingRun.result)"
+              Write-Host "Validated Commit: $($matchingRun.sourceVersion)"
+              Write-Host "========================================"
+              Write-Host "CI GOVERNANCE STATUS: PASSED"
+              Write-Host "Deployment may proceed."
+              Write-Host "========================================"
+
+            displayName: 'Enforce Successful Same-Commit CI'
+
+            env:
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+
+
   # STAGE 1: DEPLOYMENT READINESS
 
-  - stage: DeploymentReadiness
+    - stage: DeploymentReadiness
     displayName: 'Azure Deployment Readiness'
+    dependsOn: CIGovernance
+    condition: succeeded()
 
     jobs:
       - job: ValidateDeploymentAgent
