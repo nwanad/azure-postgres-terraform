@@ -1,6 +1,6 @@
 
 output "vnet_id" {
-  description = "Virtual network resource ID"
+  description = "Virtual network ID"
   value       = azurerm_virtual_network.this.id
 }
 
@@ -17,4 +17,14 @@ output "postgresql_subnet_id" {
 output "management_subnet_id" {
   description = "Management subnet ID"
   value       = azurerm_subnet.management.id
+}
+
+output "postgresql_nsg_id" {
+  description = "PostgreSQL network security group ID"
+  value       = azurerm_network_security_group.postgresql.id
+}
+
+output "management_nsg_id" {
+  description = "Management network security group ID"
+  value       = azurerm_network_security_group.management.id
 }
