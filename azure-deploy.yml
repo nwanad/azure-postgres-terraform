@@ -134,7 +134,7 @@ stages:
 
   # STAGE 1: DEPLOYMENT READINESS
 
-    - stage: DeploymentReadiness
+  - stage: DeploymentReadiness
     displayName: 'Azure Deployment Readiness'
     dependsOn: CIGovernance
     condition: succeeded()
