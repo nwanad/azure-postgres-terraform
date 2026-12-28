@@ -370,9 +370,9 @@ stages:
 
                 $planDirectory = Join-Path "$(Build.ArtifactStagingDirectory)" "terraform-plan-dev"
 
-if (Test-Path $planDirectory) {
-    Remove-Item $planDirectory -Recurse -Force
-}
+                if (Test-Path $planDirectory) {
+                    Remove-Item $planDirectory -Recurse -Force
+                }
 
                 New-Item `
                   -ItemType Directory `
@@ -471,79 +471,78 @@ if (Test-Path $planDirectory) {
                     Write-Host "Terraform Plan validation passed"
                     # Generate SHA-256 checksum for the saved plan.
 
-$planHash = (Get-FileHash `
-    -Path $planFile `
-    -Algorithm SHA256).Hash
+                    $planHash = (Get-FileHash `
+                        -Path $planFile `
+                        -Algorithm SHA256).Hash
 
-# Capture Terraform version information.
+                    # Capture Terraform version information.
 
-$versionJson = terraform version -json
+                    $versionJson = terraform version -json
 
-if ($LASTEXITCODE -ne 0) {
-    throw "Unable to determine Terraform version"
-}
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Unable to determine Terraform version"
+                    }
 
-$terraformVersion = ($versionJson -join "`n") |
-    ConvertFrom-Json
+                    $terraformVersion = ($versionJson -join "`n") |
+                        ConvertFrom-Json
 
-# Generate deployment metadata.
+                    # Generate deployment metadata.
 
-$metadata = [ordered]@{
-    environment      = "DEV"
-    buildId          = "$(Build.BuildId)"
-    pipelineId       = "$(System.DefinitionId)"
-    sourceCommit     = "$(Build.SourceVersion)"
-    sourceBranch     = "$(Build.SourceBranch)"
-    repository       = "$(Build.Repository.Name)"
-    subscriptionId   = $env:ARM_SUBSCRIPTION_ID
-    terraformVersion = $terraformVersion.terraform_version
-    platform         = $terraformVersion.platform
-    planFile         = "dev.tfplan"
-    sha256           = $planHash
-    createdUtc       = [DateTime]::UtcNow.ToString("o")
-    creates          = $creates
-    updates          = $updates
-    deletes          = $deletes
-}
+                    $metadata = [ordered]@{
+                        environment      = "DEV"
+                        buildId          = "$(Build.BuildId)"
+                        pipelineId       = "$(System.DefinitionId)"
+                        sourceCommit     = "$(Build.SourceVersion)"
+                        sourceBranch     = "$(Build.SourceBranch)"
+                        repository       = "$(Build.Repository.Name)"
+                        subscriptionId   = $env:ARM_SUBSCRIPTION_ID
+                        terraformVersion = $terraformVersion.terraform_version
+                        platform         = $terraformVersion.platform
+                        planFile         = "dev.tfplan"
+                        sha256           = $planHash
+                        createdUtc       = [DateTime]::UtcNow.ToString("o")
+                        creates          = $creates
+                        updates          = $updates
+                        deletes          = $deletes
+                    }
 
-$metadataFile = Join-Path $planDirectory "metadata.json"
+                    $metadataFile = Join-Path $planDirectory "metadata.json"
 
-$metadata |
-    ConvertTo-Json -Depth 5 |
-    Set-Content -Path $metadataFile -Encoding UTF8
+                    $metadata |
+                        ConvertTo-Json -Depth 5 |
+                        Set-Content -Path $metadataFile -Encoding UTF8
 
-Write-Host "========================================"
-Write-Host "SAVED PLAN ARTIFACT VALIDATION"
-Write-Host "========================================"
-Write-Host "Plan file: dev.tfplan"
-Write-Host "SHA256: $planHash"
-Write-Host "Build ID: $(Build.BuildId)"
-Write-Host "Commit: $(Build.SourceVersion)"
-Write-Host "Terraform version: $($terraformVersion.terraform_version)"
-Write-Host "Plan metadata generated successfully"
-Write-Host "========================================"V
+                    Write-Host "========================================"
+                    Write-Host "SAVED PLAN ARTIFACT VALIDATION"
+                    Write-Host "========================================"
+                    Write-Host "Plan file: dev.tfplan"
+                    Write-Host "SHA256: $planHash"
+                    Write-Host "Build ID: $(Build.BuildId)"
+                    Write-Host "Commit: $(Build.SourceVersion)"
+                    Write-Host "Terraform version: $($terraformVersion.terraform_version)"
+                    Write-Host "Plan metadata generated successfully"
+                    Write-Host "========================================"
 
                 }
+                catch {
+
+                    # Remove incomplete or rejected plan artifacts.
+
+                    if (Test-Path $planDirectory) {
+                        Remove-Item $planDirectory -Recurse -Force
+                    }
+
+                    throw
                 }
-catch {
+                finally {
 
-    # Remove incomplete or rejected plan artifacts.
+                    # Clear raw Terraform plan JSON from script variables.
 
-    if (Test-Path $planDirectory) {
-        Remove-Item $planDirectory -Recurse -Force
-    }
+                    $planJson = $null
+                    $plan = $null
+                }
 
-    throw
-}
-finally {
-
-    # Clear raw Terraform plan JSON from script variables.
-
-    $planJson = $null
-    $plan = $null
-}
-
-exit 0
+                exit 0
 
             env:
               TF_IN_AUTOMATION: 'true'
