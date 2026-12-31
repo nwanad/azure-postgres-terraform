@@ -47,3 +47,854 @@ stages:
               $ErrorActionPreference = "Stop"
 
               $ciDefinitionId = 1
+              $sourceCommit = $env:BUILD_SOURCEVERSION
+              $sourceBranch = $env:BUILD_SOURCEBRANCH
+              $repositoryId = $env:BUILD_REPOSITORY_ID
+              $repositoryType = $env:BUILD_REPOSITORY_PROVIDER
+              $collectionUri = $env:SYSTEM_COLLECTIONURI
+              $projectId = $env:SYSTEM_TEAMPROJECTID
+              $token = $env:SYSTEM_ACCESSTOKEN
+
+              if ([string]::IsNullOrWhiteSpace($token)) {
+                  throw "System.AccessToken is unavailable."
+              }
+
+              if ($sourceCommit -notmatch '^[a-fA-F0-9]{40}$') {
+                  throw "Invalid source commit."
+              }
+
+              if ([string]::IsNullOrWhiteSpace($sourceBranch) -or
+                  [string]::IsNullOrWhiteSpace($repositoryId) -or
+                  [string]::IsNullOrWhiteSpace($repositoryType)) {
+                  throw "Source repository metadata is unavailable."
+              }
+
+              Write-Host "========================================"
+              Write-Host "CI GOVERNANCE VALIDATION"
+              Write-Host "========================================"
+              Write-Host "CI Definition ID: $ciDefinitionId"
+              Write-Host "Source Commit: $sourceCommit"
+              Write-Host "Source Branch: $sourceBranch"
+              Write-Host "Repository: $repositoryId"
+
+              $headers = @{
+                  Authorization = "Bearer $token"
+              }
+
+              $encodedBranch = [uri]::EscapeDataString($sourceBranch)
+              $encodedRepository = [uri]::EscapeDataString($repositoryId)
+              $encodedType = [uri]::EscapeDataString($repositoryType)
+
+              $uri = "${collectionUri}${projectId}/_apis/build/builds"
+              $uri += "?definitions=$ciDefinitionId"
+              $uri += "&branchName=$encodedBranch"
+              $uri += "&repositoryId=$encodedRepository"
+              $uri += "&repositoryType=$encodedType"
+              $uri += "&statusFilter=completed"
+              $uri += "&resultFilter=succeeded"
+              $uri += "&queryOrder=finishTimeDescending"
+              $uri += '&$top=100'
+              $uri += "&api-version=7.1"
+
+              try {
+                  $response = Invoke-RestMethod `
+                      -Uri $uri `
+                      -Method Get `
+                      -Headers $headers `
+                      -TimeoutSec 60
+              }
+              catch {
+                  throw "Unable to retrieve CI execution history. Governance validation failed. $($_.Exception.Message)"
+              }
+
+              $matchingRun = $response.value |
+                  Where-Object {
+                      $_.definition.id -eq $ciDefinitionId -and
+                      $_.sourceVersion -eq $sourceCommit -and
+                      $_.sourceBranch -ceq $sourceBranch -and
+                      $_.repository.id -eq $repositoryId -and
+                      $_.status -eq "completed" -and
+                      $_.result -eq "succeeded"
+                  } |
+                  Select-Object -First 1
+
+              if (-not $matchingRun) {
+                  Write-Host "##vso[task.logissue type=error]No successful CI execution found for the exact deployment commit."
+                  throw "CI governance validation failed. Deployment blocked."
+              }
+
+              Write-Host "Matching CI Run ID: $($matchingRun.id)"
+              Write-Host "CI Result: $($matchingRun.result)"
+              Write-Host "Validated Commit: $($matchingRun.sourceVersion)"
+              Write-Host "========================================"
+              Write-Host "CI GOVERNANCE STATUS: PASSED"
+              Write-Host "Deployment may proceed."
+              Write-Host "========================================"
+
+            displayName: 'Enforce Successful Same-Commit CI'
+
+            env:
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+
+
+  # STAGE 1: DEPLOYMENT READINESS
+
+  - stage: DeploymentReadiness
+    displayName: 'Azure Deployment Readiness'
+    dependsOn: CIGovernance
+    condition: succeeded()
+
+    jobs:
+      - job: ValidateDeploymentAgent
+        displayName: 'Validate Self-Hosted Agent'
+
+        steps:
+          - checkout: self
+            clean: true
+            persistCredentials: false
+
+          - powershell: |
+              $ErrorActionPreference = "Stop"
+
+              Write-Host "Agent: $(Agent.Name)"
+              Write-Host "Agent OS: $(Agent.OS)"
+
+              terraform version
+              if ($LASTEXITCODE -ne 0) {
+                  throw "Terraform is unavailable"
+              }
+
+              az version
+              if ($LASTEXITCODE -ne 0) {
+                  throw "Azure CLI is unavailable"
+              }
+
+              Write-Host "Agent validation passed"
+
+            displayName: 'Validate Terraform and Azure CLI'
+
+          - task: AzureCLI@2
+            displayName: 'Validate Federated Azure Authentication'
+            inputs:
+              azureSubscription: 'sc-azure-postgres-dev'
+              scriptType: 'ps'
+              scriptLocation: 'inlineScript'
+              addSpnToEnvironment: true
+              inlineScript: |
+                $ErrorActionPreference = "Stop"
+
+                az account show --output table
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Azure authentication failed"
+                }
+
+                az group show `
+                  --name "$(TF_VAR_resource_group_name)" `
+                  --output table
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "DEV resource group access failed"
+                }
+
+                Write-Host "Federated authentication passed"
+
+  # STAGE 2: TERRAFORM REMOTE BACKEND
+
+  - stage: TerraformBackend
+    displayName: 'Terraform Remote Backend'
+    dependsOn: DeploymentReadiness
+    condition: succeeded()
+
+    jobs:
+      - job: InitializeTerraform
+        displayName: 'Initialize Terraform Remote State'
+
+        steps:
+          - checkout: self
+            clean: true
+            persistCredentials: false
+
+          - task: AzureCLI@2
+            displayName: 'Initialize Azure Storage Backend'
+            inputs:
+              azureSubscription: 'sc-azure-postgres-dev'
+              scriptType: 'ps'
+              scriptLocation: 'inlineScript'
+              addSpnToEnvironment: true
+              workingDirectory: '$(terraformWorkingDirectory)'
+              inlineScript: |
+                $ErrorActionPreference = "Stop"
+
+                $env:ARM_CLIENT_ID = $env:servicePrincipalId
+                $env:ARM_TENANT_ID = $env:tenantId
+                $env:ARM_OIDC_TOKEN = $env:idToken
+                $env:ARM_USE_OIDC = "true"
+                $env:ARM_USE_AZUREAD = "true"
+
+                $env:ARM_SUBSCRIPTION_ID = az account show --query id -o tsv
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Subscription lookup failed"
+                }
+
+                terraform init `
+                  -backend-config="backend.hcl" `
+                  -reconfigure `
+                  -input=false `
+                  -lockfile=readonly
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Terraform initialization failed"
+                }
+
+                terraform validate
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Terraform validation failed"
+                }
+
+                terraform state list
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Remote state access failed"
+                }
+
+                Write-Host "Remote backend validation passed"
+
+
+  # STAGE 3: TERRAFORM PLAN
+
+  - stage: TerraformPlan
+    displayName: 'Terraform Infrastructure Plan'
+    dependsOn: TerraformBackend
+    condition: succeeded()
+
+    jobs:
+      - job: GenerateTerraformPlan
+        displayName: 'Generate DEV Infrastructure Plan'
+
+        steps:
+          - checkout: self
+            clean: true
+            persistCredentials: false
+
+          - task: AzureCLI@2
+            displayName: 'Generate Terraform Plan'
+
+            inputs:
+              azureSubscription: 'sc-azure-postgres-dev'
+              scriptType: 'ps'
+              scriptLocation: 'inlineScript'
+              addSpnToEnvironment: true
+              workingDirectory: '$(terraformWorkingDirectory)'
+
+              inlineScript: |
+                $ErrorActionPreference = "Stop"
+
+                # Configure Azure workload identity authentication.
+
+                $env:ARM_CLIENT_ID = $env:servicePrincipalId
+                $env:ARM_TENANT_ID = $env:tenantId
+                $env:ARM_OIDC_TOKEN = $env:idToken
+                $env:ARM_USE_OIDC = "true"
+                $env:ARM_USE_AZUREAD = "true"
+
+                $env:ARM_SUBSCRIPTION_ID = az account show --query id -o tsv
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Subscription lookup failed"
+                }
+
+                # Validate required environment variables.
+
+                $requiredVariables = @(
+                    "TF_VAR_resource_group_name",
+                    "TF_VAR_location",
+                    "TF_VAR_vnet_name",
+                    "TF_VAR_vnet_address_space",
+                    "TF_VAR_postgresql_subnet_name",
+                    "TF_VAR_postgresql_subnet_prefixes",
+                    "TF_VAR_management_subnet_name",
+                    "TF_VAR_management_subnet_prefixes",
+                    "TF_VAR_private_dns_zone_name",
+                    "TF_VAR_vnet_link_name",
+                    "TF_VAR_tags"
+                )
+
+                foreach ($variable in $requiredVariables) {
+                    $value = [Environment]::GetEnvironmentVariable($variable)
+
+                    if ([string]::IsNullOrWhiteSpace($value)) {
+                        throw "Required Terraform variable missing: $variable"
+                    }
+
+                    if ($value -match '^\$\(.+\)$') {
+                        throw "Unresolved pipeline variable: $variable"
+                    }
+
+                    Write-Host "Validated variable: $variable"
+                }
+
+                # Prevent local tfvars from overriding pipeline variables.
+
+                $unexpectedFiles = Get-ChildItem -Path . -File -Force |
+                    Where-Object {
+                        $_.Name -eq "terraform.tfvars" -or
+                        $_.Name -eq "terraform.tfvars.json" -or
+                        $_.Name -like "*.auto.tfvars" -or
+                        $_.Name -like "*.auto.tfvars.json"
+                    }
+
+                if ($unexpectedFiles) {
+                    throw "Unexpected automatically loaded Terraform variable files detected"
+                }
+
+                # Initialize the remote Terraform backend.
+
+                terraform init `
+                  -backend-config="backend.hcl" `
+                  -reconfigure `
+                  -input=false `
+                  -lockfile=readonly `
+                  -no-color
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Terraform initialization failed"
+                }
+
+                # Validate Terraform configuration.
+
+                terraform validate -no-color
+
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Terraform validation failed"
+                }
+
+                # Create a temporary directory for the saved plan.
+
+                $planDirectory = Join-Path "$(Build.ArtifactStagingDirectory)" "terraform-plan-dev"
+
+                if (Test-Path $planDirectory) {
+                    Remove-Item $planDirectory -Recurse -Force
+                }
+
+                New-Item `
+                  -ItemType Directory `
+                  -Path $planDirectory `
+                  -Force | Out-Null
+
+                $planFile = Join-Path $planDirectory "dev.tfplan"
+
+                try {
+
+                    Write-Host "Generating DEV infrastructure plan"
+
+                    terraform plan `
+                      -input=false `
+                      -lock=true `
+                      -lock-timeout=5m `
+                      -detailed-exitcode `
+                      -no-color `
+                      "-out=$planFile"
+
+                    $planExitCode = $LASTEXITCODE
+
+                    switch ($planExitCode) {
+                        0 {
+                            Write-Host "Terraform Plan succeeded: No changes required"
+                        }
+
+                        1 {
+                            throw "Terraform Plan failed"
+                        }
+
+                        2 {
+                            Write-Host "Terraform Plan succeeded: Infrastructure changes detected"
+                        }
+
+                        default {
+                            throw "Unexpected Terraform exit code: $planExitCode"
+                        }
+                    }
+
+                    if (-not (Test-Path $planFile)) {
+                        throw "Terraform plan file was not generated"
+                    }
+
+                    # Inspect the saved plan without publishing raw JSON.
+
+                    $planJson = terraform show -json $planFile
+
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Unable to inspect Terraform plan"
+                    }
+
+                    $plan = ($planJson -join "`n") | ConvertFrom-Json
+
+                    $creates = 0
+                    $updates = 0
+                    $deletes = 0
+
+                    foreach ($resource in $plan.resource_changes) {
+
+                        if ($resource.mode -ne "managed") {
+                            continue
+                        }
+
+                        $actions = @($resource.change.actions)
+
+                        if ($actions -contains "create") {
+                            $creates++
+                        }
+
+                        if ($actions -contains "update") {
+                            $updates++
+                        }
+
+                        if ($actions -contains "delete") {
+                            $deletes++
+                        }
+                    }
+
+                    Write-Host "========================================"
+                    Write-Host "TERRAFORM PLAN SUMMARY"
+                    Write-Host "========================================"
+                    Write-Host "Environment: DEV"
+                    Write-Host "Commit: $(Build.SourceVersion)"
+                    Write-Host "Resources to create: $creates"
+                    Write-Host "Resources to update: $updates"
+                    Write-Host "Resources to delete: $deletes"
+                    Write-Host "========================================"
+
+                    # Block destructive changes, including replacements.
+
+                    if ($deletes -gt 0) {
+                        throw "Destructive infrastructure changes detected. Deployment blocked."
+                    }
+
+                    Write-Host "Terraform Plan validation passed"
+                    # Generate SHA-256 checksum for the saved plan.
+
+                    $planHash = (Get-FileHash `
+                        -Path $planFile `
+                        -Algorithm SHA256).Hash
+
+                    # Capture Terraform version information.
+
+                    $versionJson = terraform version -json
+
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Unable to determine Terraform version"
+                    }
+
+                    $terraformVersion = ($versionJson -join "`n") |
+                        ConvertFrom-Json
+
+                    # Generate deployment metadata.
+
+                    $metadata = [ordered]@{
+                        environment      = "DEV"
+                        buildId          = "$(Build.BuildId)"
+                        pipelineId       = "$(System.DefinitionId)"
+                        sourceCommit     = "$(Build.SourceVersion)"
+                        sourceBranch     = "$(Build.SourceBranch)"
+                        repository       = "$(Build.Repository.Name)"
+                        subscriptionId   = $env:ARM_SUBSCRIPTION_ID
+                        terraformVersion = $terraformVersion.terraform_version
+                        platform         = $terraformVersion.platform
+                        planFile         = "dev.tfplan"
+                        sha256           = $planHash
+                        backendSha256    = (Get-FileHash -LiteralPath "backend.hcl" -Algorithm SHA256).Hash
+                        lockfileSha256   = (Get-FileHash -LiteralPath ".terraform.lock.hcl" -Algorithm SHA256).Hash
+                        createdUtc       = [DateTime]::UtcNow.ToString("o")
+                        creates          = $creates
+                        updates          = $updates
+                        deletes          = $deletes
+                    }
+
+                    $metadataFile = Join-Path $planDirectory "metadata.json"
+
+                    $metadata |
+                        ConvertTo-Json -Depth 5 |
+                        Set-Content -Path $metadataFile -Encoding UTF8
+
+                    Write-Host "========================================"
+                    Write-Host "SAVED PLAN ARTIFACT VALIDATION"
+                    Write-Host "========================================"
+                    Write-Host "Plan file: dev.tfplan"
+                    Write-Host "SHA256: $planHash"
+                    Write-Host "Build ID: $(Build.BuildId)"
+                    Write-Host "Commit: $(Build.SourceVersion)"
+                    Write-Host "Terraform version: $($terraformVersion.terraform_version)"
+                    Write-Host "Plan metadata generated successfully"
+                    Write-Host "========================================"
+
+                }
+                catch {
+
+                    # Remove incomplete or rejected plan artifacts.
+
+                    if (Test-Path $planDirectory) {
+                        Remove-Item $planDirectory -Recurse -Force
+                    }
+
+                    throw
+                }
+                finally {
+
+                    # Clear raw Terraform plan JSON from script variables.
+
+                    $planJson = $null
+                    $plan = $null
+                }
+
+                exit 0
+
+            env:
+              TF_IN_AUTOMATION: 'true'
+              TF_INPUT: 'false'
+
+              TF_VAR_resource_group_name: $(TF_VAR_resource_group_name)
+              TF_VAR_location: $(TF_VAR_location)
+              TF_VAR_vnet_name: $(TF_VAR_vnet_name)
+              TF_VAR_vnet_address_space: $(TF_VAR_vnet_address_space)
+              TF_VAR_postgresql_subnet_name: $(TF_VAR_postgresql_subnet_name)
+              TF_VAR_postgresql_subnet_prefixes: $(TF_VAR_postgresql_subnet_prefixes)
+              TF_VAR_management_subnet_name: $(TF_VAR_management_subnet_name)
+              TF_VAR_management_subnet_prefixes: $(TF_VAR_management_subnet_prefixes)
+              TF_VAR_private_dns_zone_name: $(TF_VAR_private_dns_zone_name)
+              TF_VAR_vnet_link_name: $(TF_VAR_vnet_link_name)
+              TF_VAR_tags: $(TF_VAR_tags)
+          # Publish the validated Terraform plan.
+
+          - task: PublishPipelineArtifact@1
+            displayName: 'Publish Validated DEV Terraform Plan'
+            condition: succeeded()
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/terraform-plan-dev'
+              artifact: 'terraform-plan-dev'
+              publishLocation: 'pipeline'
+
+          # Remove sensitive plan files from the deployment agent.
+
+          - powershell: |
+              $ErrorActionPreference = "Stop"
+
+              $planDirectory = Join-Path "$(Build.ArtifactStagingDirectory)" "terraform-plan-dev"
+
+              if (Test-Path $planDirectory) {
+                  Remove-Item $planDirectory -Recurse -Force
+              }
+
+              Write-Host "Local Terraform plan cleanup completed"
+
+            displayName: 'Clean Local Terraform Plan Files'
+            condition: always()
+
+  # STAGE 4: APPROVED DEV TERRAFORM APPLY
+  # The environment's checks (approval and exclusive lock) are configured in Azure DevOps.
+  # Omit this stage entirely for plan-only runs.
+  - ${{ if eq(parameters.deployDev, true) }}:
+    - stage: TerraformApply
+      displayName: 'Approved DEV Infrastructure Deployment'
+      dependsOn: TerraformPlan
+      condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/feature/azure-terraform-deployment'))
+      lockBehavior: sequential
+
+      jobs:
+        - deployment: ApplyApprovedPlan
+          displayName: 'Apply and Verify Approved DEV Plan'
+          environment: 'Azure-PostgreSQL-DEV'
+          timeoutInMinutes: 60
+          cancelTimeoutInMinutes: 5
+          workspace:
+            clean: all
+          strategy:
+            runOnce:
+              deploy:
+                steps:
+                  - download: none
+
+                  - checkout: self
+                    clean: true
+                    persistCredentials: false
+
+                  - powershell: |
+                      $ErrorActionPreference = "Stop"
+                      $dir = Join-Path $env:AGENT_TEMPDIRECTORY "terraform-apply-$env:BUILD_BUILDID-$env:SYSTEM_JOBATTEMPT"
+                      if (Test-Path -LiteralPath $dir) {
+                          Remove-Item -LiteralPath $dir -Recurse -Force
+                      }
+                      New-Item -ItemType Directory -Path $dir -Force | Out-Null
+                    displayName: 'Prepare Isolated Plan Download Directory'
+
+                  - task: DownloadPipelineArtifact@2
+                    displayName: 'Download Saved Plan from This CD Run'
+                    inputs:
+                      buildType: 'current'
+                      artifactName: 'terraform-plan-dev'
+                      targetPath: '$(Agent.TempDirectory)/terraform-apply-$(Build.BuildId)-$(System.JobAttempt)'
+
+                  - task: AzureCLI@2
+                    displayName: 'Validate, Apply and Verify Approved Terraform Plan'
+                    inputs:
+                      azureSubscription: 'sc-azure-postgres-dev'
+                      scriptType: 'ps'
+                      scriptLocation: 'inlineScript'
+                      addSpnToEnvironment: true
+                      workingDirectory: '$(terraformWorkingDirectory)'
+                      inlineScript: |
+                        $ErrorActionPreference = "Stop"
+
+                        function Assert-Equal {
+                            param($Actual, $Expected, [string]$Label)
+                            if ($null -eq $Actual -or $null -eq $Expected -or
+                                [string]$Actual -cne [string]$Expected) {
+                                throw "Validation failed: $Label"
+                            }
+                        }
+
+                        function Get-AzureJson {
+                            param([string[]]$Arguments)
+                            $result = & az @Arguments --only-show-errors --output json
+                            if ($LASTEXITCODE -ne 0) {
+                                throw "Azure verification command failed: $($Arguments -join ' ')"
+                            }
+                            return (($result -join "`n") | ConvertFrom-Json)
+                        }
+
+                        $planDirectory = Join-Path $env:AGENT_TEMPDIRECTORY "terraform-apply-$env:BUILD_BUILDID-$env:SYSTEM_JOBATTEMPT"
+                        $planFile = Join-Path $planDirectory "dev.tfplan"
+                        $metadataFile = Join-Path $planDirectory "metadata.json"
+
+                        try {
+                            # Fail closed on a wrong pipeline, branch, subscription or resource group.
+                            Assert-Equal $env:SYSTEM_DEFINITIONID "2" "CD pipeline ID"
+                            Assert-Equal $env:BUILD_SOURCEBRANCH "refs/heads/feature/azure-terraform-deployment" "DEV deployment branch"
+                            Assert-Equal $env:BUILD_REPOSITORY_NAME "nwanad/azure-postgres-terraform" "repository"
+
+                            $commit = git rev-parse HEAD
+                            if ($LASTEXITCODE -ne 0) { throw "Unable to identify checked-out commit" }
+                            Assert-Equal $commit $env:BUILD_SOURCEVERSION "checkout commit"
+
+                            $env:ARM_CLIENT_ID = $env:servicePrincipalId
+                            $env:ARM_TENANT_ID = $env:tenantId
+                            $env:ARM_OIDC_TOKEN = $env:idToken
+                            $env:ARM_USE_OIDC = "true"
+                            $env:ARM_USE_AZUREAD = "true"
+
+                            foreach ($name in @("ARM_CLIENT_ID", "ARM_TENANT_ID", "ARM_OIDC_TOKEN")) {
+                                if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+                                    throw "Required federated identity variable missing: $name"
+                                }
+                            }
+
+                            $env:ARM_SUBSCRIPTION_ID = az account show --query id -o tsv
+                            if ($LASTEXITCODE -ne 0) { throw "Subscription lookup failed" }
+
+                            $expectedSubscription = "f9670b4d-7512-4a8d-ae25-307285defe67"
+                            $expectedResourceGroup = "rg-postgres-dev-eastus2-001"
+                            Assert-Equal $env:ARM_SUBSCRIPTION_ID $expectedSubscription "DEV subscription"
+
+                            # Ensure injected CLI arguments cannot change this apply.
+                            foreach ($name in @("TF_CLI_ARGS", "TF_CLI_ARGS_init", "TF_CLI_ARGS_show", "TF_CLI_ARGS_apply", "TF_CLI_ARGS_state", "TF_CLI_ARGS_state_list")) {
+                                Remove-Item -Path "Env:$name" -ErrorAction SilentlyContinue
+                            }
+
+                            # Validate the two expected files and their metadata.
+                            foreach ($file in @($planFile, $metadataFile)) {
+                                if (-not (Test-Path -LiteralPath $file -PathType Leaf) -or
+                                    (Get-Item -LiteralPath $file).Length -eq 0) {
+                                    throw "Saved plan evidence is missing or empty"
+                                }
+                            }
+
+                            $metadata = Get-Content -LiteralPath $metadataFile -Raw | ConvertFrom-Json
+                            Assert-Equal $metadata.environment "DEV" "environment"
+                            Assert-Equal $metadata.buildId $env:BUILD_BUILDID "current pipeline run"
+                            Assert-Equal $metadata.pipelineId $env:SYSTEM_DEFINITIONID "pipeline definition"
+                            Assert-Equal $metadata.sourceCommit $env:BUILD_SOURCEVERSION "source commit"
+                            Assert-Equal $metadata.sourceBranch $env:BUILD_SOURCEBRANCH "source branch"
+                            Assert-Equal $metadata.repository $env:BUILD_REPOSITORY_NAME "repository"
+                            Assert-Equal $metadata.subscriptionId $expectedSubscription "planned subscription"
+                            Assert-Equal $metadata.planFile "dev.tfplan" "saved-plan filename"
+
+                            $createdUtc = [DateTimeOffset]::Parse([string]$metadata.createdUtc, [Globalization.CultureInfo]::InvariantCulture)
+                            $age = [DateTimeOffset]::UtcNow - $createdUtc
+                            if ($age.TotalHours -gt 24 -or $age.TotalMinutes -lt -5) {
+                                throw "Saved plan is expired or has an invalid creation time. Generate a fresh plan."
+                            }
+
+                            $actualHash = (Get-FileHash -LiteralPath $planFile -Algorithm SHA256).Hash
+                            Assert-Equal $actualHash $metadata.sha256 "saved-plan SHA-256"
+                            Assert-Equal (Get-FileHash -LiteralPath "backend.hcl" -Algorithm SHA256).Hash $metadata.backendSha256 "backend configuration SHA-256"
+                            Assert-Equal (Get-FileHash -LiteralPath ".terraform.lock.hcl" -Algorithm SHA256).Hash $metadata.lockfileSha256 "provider lockfile SHA-256"
+
+                            $versionJson = terraform version -json
+                            if ($LASTEXITCODE -ne 0) { throw "Unable to obtain Terraform version" }
+                            $version = ($versionJson -join "`n") | ConvertFrom-Json
+                            Assert-Equal $version.terraform_version $metadata.terraformVersion "Terraform version"
+                            Assert-Equal $version.platform $metadata.platform "Terraform platform"
+
+                            terraform init -backend-config="backend.hcl" -reconfigure -input=false -lockfile=readonly -no-color
+                            if ($LASTEXITCODE -ne 0) { throw "Terraform initialization failed" }
+
+                            # Reinspect the exact saved plan in memory. Never publish raw plan JSON.
+                            $planJson = terraform show -json $planFile
+                            if ($LASTEXITCODE -ne 0) { throw "Unable to inspect saved plan" }
+                            $plan = ($planJson -join "`n") | ConvertFrom-Json
+                            Assert-Equal $plan.terraform_version $metadata.terraformVersion "saved plan Terraform version"
+
+                            if ($plan.errored -eq $true -or $plan.complete -eq $false) {
+                                throw "Terraform plan is errored or incomplete"
+                            }
+
+                            Assert-Equal $plan.variables.resource_group_name.value $expectedResourceGroup "planned resource group"
+                            Assert-Equal $plan.variables.location.value "eastus2" "planned Azure region"
+
+                            # Validate the inputs needed for the post-apply checks before changing Azure.
+                            $vnetName = [string]$plan.variables.vnet_name.value
+                            $pgSubnetName = [string]$plan.variables.postgresql_subnet_name.value
+                            $mgmtSubnetName = [string]$plan.variables.management_subnet_name.value
+                            $zoneName = [string]$plan.variables.private_dns_zone_name.value
+                            $linkName = [string]$plan.variables.vnet_link_name.value
+                            foreach ($name in @($vnetName, $pgSubnetName, $mgmtSubnetName, $zoneName, $linkName)) {
+                                if ([string]::IsNullOrWhiteSpace($name)) { throw "Required networking verification name missing" }
+                            }
+
+                            $creates = 0
+                            $updates = 0
+                            $deletes = 0
+                            $managedAddresses = @()
+                            foreach ($resource in $plan.resource_changes) {
+                                if ($resource.mode -ne "managed") { continue }
+                                $actions = @($resource.change.actions)
+                                $managedAddresses += [string]$resource.address
+                                if ($actions -contains "create") { $creates++ }
+                                if ($actions -contains "update") { $updates++ }
+                                if ($actions -contains "delete") { $deletes++ }
+                                if ($actions.Count -ne 1 -or
+                                    $actions[0] -notin @("no-op", "create", "update")) {
+                                    throw "Destructive or unsupported action for $($resource.address)"
+                                }
+
+                                # Check resource-group and Azure IDs when they are already known.
+                                $after = $resource.change.after
+                                if ($after.resource_group_name) {
+                                    Assert-Equal $after.resource_group_name $expectedResourceGroup "resource-group scope for $($resource.address)"
+                                }
+                                foreach ($id in @($after.id, $after.subnet_id, $after.network_security_group_id, $after.virtual_network_id)) {
+                                    if ($id -and ([string]$id).StartsWith("/subscriptions/", [StringComparison]::OrdinalIgnoreCase)) {
+                                        $expectedPrefix = "/subscriptions/$expectedSubscription/resourceGroups/$expectedResourceGroup/"
+                                        if (-not ([string]$id).StartsWith($expectedPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                                            throw "Out-of-scope Azure resource ID in $($resource.address)"
+                                        }
+                                    }
+                                }
+                            }
+
+                            Assert-Equal $creates $metadata.creates "create count"
+                            Assert-Equal $updates $metadata.updates "update count"
+                            Assert-Equal $deletes $metadata.deletes "delete count"
+                            if ($deletes -ne 0) { throw "Destructive Terraform changes are forbidden" }
+                            if ($managedAddresses.Count -eq 0) { throw "Saved plan contains no managed infrastructure" }
+                            if (($creates + $updates) -gt 0 -and $plan.applyable -ne $true) {
+                                throw "Terraform reports the plan cannot be applied"
+                            }
+
+                            Write-Host "========================================"
+                            Write-Host "APPROVED PLAN VALIDATION: PASSED"
+                            Write-Host "Build: $env:BUILD_BUILDID"
+                            Write-Host "Commit: $env:BUILD_SOURCEVERSION"
+                            Write-Host "SHA256: $actualHash"
+                            Write-Host "Create: $creates | Update: $updates | Delete: $deletes"
+                            Write-Host "========================================"
+
+                            # Execute exactly the reviewed saved plan; never generate a new plan here.
+                            # The Azure DevOps environment approval is the authorization.
+                            Assert-Equal (Get-FileHash -LiteralPath $planFile -Algorithm SHA256).Hash $metadata.sha256 "pre-apply checksum"
+                            terraform apply -input=false -no-color -lock=true -lock-timeout=5m $planFile
+                            if ($LASTEXITCODE -ne 0) {
+                                throw "Terraform apply failed. Inspect Azure and state before a new run; do not retry blindly."
+                            }
+
+                            Write-Host "TERRAFORM APPLY: SUCCEEDED"
+
+                            # Confirm planned managed addresses are recorded in remote state.
+                            $stateAddresses = @(terraform state list)
+                            if ($LASTEXITCODE -ne 0) { throw "Unable to read remote state after apply" }
+                            foreach ($address in $managedAddresses) {
+                                if ($stateAddresses -cnotcontains $address) {
+                                    throw "Post-deployment state is missing managed resource: $address"
+                                }
+                            }
+                            Write-Host "Verified $($managedAddresses.Count) planned managed resource addresses in remote state"
+
+                            # Independently confirm the initial DEV networking and DNS foundation in Azure.
+                            $rg = $expectedResourceGroup
+                            $vnet = Get-AzureJson -Arguments @("network", "vnet", "show", "--resource-group", $rg, "--name", $vnetName)
+                            Assert-Equal $vnet.provisioningState "Succeeded" "VNet provisioning state"
+                            Write-Host "Verified VNet: $vnetName"
+
+                            foreach ($subnetName in @($pgSubnetName, $mgmtSubnetName)) {
+                                $subnet = Get-AzureJson -Arguments @("network", "vnet", "subnet", "show", "--resource-group", $rg, "--vnet-name", $vnetName, "--name", $subnetName)
+                                Assert-Equal $subnet.provisioningState "Succeeded" "subnet provisioning state: $subnetName"
+                                if ([string]::IsNullOrWhiteSpace($subnet.networkSecurityGroup.id)) {
+                                    throw "NSG is not associated with subnet $subnetName"
+                                }
+                                $nsg = Get-AzureJson -Arguments @("network", "nsg", "show", "--ids", [string]$subnet.networkSecurityGroup.id)
+                                Assert-Equal $nsg.provisioningState "Succeeded" "NSG provisioning state: $subnetName"
+
+                                if ($subnetName -ceq $pgSubnetName) {
+                                    if (@($subnet.delegations.serviceName) -notcontains "Microsoft.DBforPostgreSQL/flexibleServers") {
+                                        throw "PostgreSQL subnet delegation is missing"
+                                    }
+                                }
+                                Write-Host "Verified subnet and NSG: $subnetName"
+                            }
+
+                            # Independently verify each planned custom NSG rule.
+                            foreach ($resource in $plan.resource_changes) {
+                                if ($resource.mode -ne "managed" -or $resource.type -ne "azurerm_network_security_rule") { continue }
+                                $expected = $resource.change.after
+                                $rule = Get-AzureJson -Arguments @("network", "nsg", "rule", "show", "--resource-group", $rg, "--nsg-name", [string]$expected.network_security_group_name, "--name", [string]$expected.name)
+                                Assert-Equal $rule.provisioningState "Succeeded" "NSG rule provisioning state"
+                                Assert-Equal $rule.access $expected.access "NSG rule access"
+                                Assert-Equal $rule.direction $expected.direction "NSG rule direction"
+                                Assert-Equal $rule.priority $expected.priority "NSG rule priority"
+                                Write-Host "Verified NSG rule: $($expected.name)"
+                            }
+
+                            $zone = Get-AzureJson -Arguments @("network", "private-dns", "zone", "show", "--resource-group", $rg, "--name", $zoneName)
+                            Assert-Equal $zone.name $zoneName "private DNS zone name"
+                            $link = Get-AzureJson -Arguments @("network", "private-dns", "link", "vnet", "show", "--resource-group", $rg, "--zone-name", $zoneName, "--name", $linkName)
+                            Assert-Equal $link.provisioningState "Succeeded" "private DNS link provisioning state"
+                            if ([string]$link.virtualNetwork.id -ine [string]$vnet.id) {
+                                throw "Private DNS link points to the wrong VNet"
+                            }
+                            if ($link.registrationEnabled -ne $false) {
+                                throw "Unexpected private DNS automatic registration setting"
+                            }
+
+                            Write-Host "Verified private DNS zone and VNet link: $zoneName / $linkName"
+                            Write-Host "========================================"
+                            Write-Host "DEV INFRASTRUCTURE DEPLOYMENT: VERIFIED"
+                            Write-Host "========================================"
+                        }
+                        finally {
+                            $planJson = $null
+                            $plan = $null
+                            Remove-Item -Path Env:ARM_OIDC_TOKEN -ErrorAction SilentlyContinue
+                        }
+                        exit 0
+
+                  - powershell: |
+                      $ErrorActionPreference = "Stop"
+                      $dir = Join-Path $env:AGENT_TEMPDIRECTORY "terraform-apply-$env:BUILD_BUILDID-$env:SYSTEM_JOBATTEMPT"
+                      if (Test-Path -LiteralPath $dir) {
+                          Remove-Item -LiteralPath $dir -Recurse -Force
+                      }
+                      Write-Host "Downloaded plan cleanup completed"
+                    displayName: 'Clean Downloaded Saved Plan Files'
+                    condition: always()
